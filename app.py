@@ -1,10 +1,12 @@
 import glob
 import re
+import time
 from datetime import datetime, timezone
 from html import escape
 import altair as alt
 import pandas as pd
 import pydeck as pdk
+import requests
 import streamlit as st
 import db
 
@@ -62,7 +64,7 @@ button[data-testid="stBaseButton-primaryFormSubmit"] p {color:#FFFFFF !important
 .st-key-navband .stButton > button:hover {background:#C5DDF6;}
 .st-key-navband .stButton > button[kind="primary"],
 .st-key-navband button[data-testid="stBaseButton-primary"] {background:#123F7A !important;}
-.st-key-navband button[data-testid="stBaseButton-primary"] p,
+.st-key-navband button[kind="primary"] p,
 .st-key-navband button[data-testid="stBaseButton-primary"] p {color:#FFFFFF !important;}
 
 /* ---------- Títulos ---------- */
@@ -243,29 +245,70 @@ def grafica_categorias(reportes):
     st.altair_chart(chart, theme=None)
 
 
+@st.cache_data(show_spinner=False, ttl=86400)
+def _punto_desde_direccion(direccion):
+    """Obtiene un punto solo a partir de la dirección con Nominatim."""
+    consulta = (direccion or "").strip()
+    if not consulta:
+        return None
+    if "juárez" not in consulta.lower() and "juarez" not in consulta.lower():
+        consulta += ", Ciudad Juárez, Chihuahua, México"
+    try:
+        resp = requests.get(
+            "https://nominatim.openstreetmap.org/search",
+            params={"q": consulta, "format": "json", "limit": 1, "countrycodes": "mx"},
+            headers={"User-Agent": "ReportaBaches-Juarez/1.0"},
+            timeout=8,
+        )
+        resp.raise_for_status()
+        datos = resp.json()
+        if datos:
+            time.sleep(1.05)
+            return float(datos[0]["lat"]), float(datos[0]["lon"])
+    except Exception:
+        pass
+    return None
+
+
 def mapa(reportes):
-    pts = [{"latitude": float(r["latitud"]), "longitude": float(r["longitud"]), "titulo": r["titulo"]}
-           for r in reportes if r.get("latitud") is not None and r.get("longitud") is not None]
+    pts = []
+    for r in reportes:
+        punto = _punto_desde_direccion(r.get("direccion"))
+        if punto:
+            pts.append({
+                "latitude": punto[0],
+                "longitude": punto[1],
+                "titulo": r["titulo"],
+                "direccion": r.get("direccion", ""),
+            })
     if not pts:
-        aviso("Los reportes aún no tienen coordenadas.")
+        aviso("No se pudieron ubicar las direcciones en el mapa.")
         return
     df = pd.DataFrame(pts)
-    capa = pdk.Layer("ScatterplotLayer", df, get_position="[longitude, latitude]", get_radius=140,
-                     get_fill_color=[56, 189, 248, 230], get_line_color=[255, 255, 255], line_width_min_pixels=2,
-                     stroked=True, pickable=True)
-    vista = pdk.ViewState(latitude=float(df.latitude.mean()), longitude=float(df.longitude.mean()), zoom=11)
-    st.pydeck_chart(pdk.Deck(layers=[capa], initial_view_state=vista, map_style="dark",
-                             tooltip={"text": "{titulo}"}))
-
-
-def numero(texto):
-    texto = (texto or "").strip()
-    if not texto:
-        return None
-    try:
-        return float(texto)
-    except ValueError:
-        raise db.ErrorApp("La latitud y la longitud deben ser números.")
+    capa = pdk.Layer(
+        "ScatterplotLayer",
+        df,
+        get_position="[longitude, latitude]",
+        get_radius=140,
+        get_fill_color=[56, 189, 248, 230],
+        get_line_color=[255, 255, 255],
+        line_width_min_pixels=2,
+        stroked=True,
+        pickable=True,
+    )
+    vista = pdk.ViewState(
+        latitude=float(df.latitude.mean()),
+        longitude=float(df.longitude.mean()),
+        zoom=11,
+    )
+    st.pydeck_chart(
+        pdk.Deck(
+            layers=[capa],
+            initial_view_state=vista,
+            map_style="dark",
+            tooltip={"text": "{titulo}\n{direccion}"},
+        )
+    )
 
 
 # ---------- Sesión y barra superior ----------
@@ -515,10 +558,8 @@ elif pagina == "Consulta":
     with der:
         with st.container(border=True):
             st.subheader("Mapa de reportes")
-            with st.spinner("Ubicando reportes en el mapa…"):
-                if db.completar_coordenadas():
-                    reportes = db.listar_reportes()
-            mapa(reportes)
+            with st.spinner("Ubicando direcciones en el mapa…"):
+                mapa(reportes)
 
 # ---------- NUEVO REPORTE ----------
 elif pagina == "Nuevo reporte":
@@ -534,9 +575,10 @@ elif pagina == "Nuevo reporte":
             enviar = st.form_submit_button("Publicar reporte", type="primary")
         if enviar:
             try:
-                with st.spinner("Ubicando la dirección en el mapa…"):
+                with st.spinner("Publicando reporte y ubicando dirección…"):
                     nuevo = db.crear_reporte(usuario["id"], categoria["id"], t, d, dire)
-                if nuevo.get("latitud") is None:
+                    punto = _punto_desde_direccion(dire)
+                if punto is None:
                     aviso(f"Reporte publicado (folio {folio(nuevo['id'])}), pero no pudimos ubicar la dirección en el mapa. "
                           "Prueba a editarla con calle, número y colonia.", "warn")
                 else:
